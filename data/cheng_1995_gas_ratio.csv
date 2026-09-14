@@ -1,0 +1,4 @@
+hbr_percent,cl2_percent,etch_rate_nm_min,pressure_mtorr,source_power_w,bias_v,o2_percent,material,source
+0,100,216.6,2.1,280,235,0,poly-Si,Cheng_1995_Table_I
+20,80,249.8,2.1,280,235,0,poly-Si,Cheng_1995_Table_I
+100,0,133.4,2.1,280,235,0,poly-Si,Cheng_1995_Table_I
