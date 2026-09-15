@@ -1,33 +1,12 @@
-from dataclasses import dataclass
 from typing import Dict, List
 
 from etch_model import predict_etch
 
 
 # ============================================================
-# Literature references used as constraints
+# FAB anchor / target
 # ============================================================
-# 1) Vyvoda et al., JVST A 16(6), 3247-3258 (1998)
-#    DOI: 10.1116/1.581530
-#    - SiO2-masked crystalline Si, TCP high-density plasma
-#    - higher source/bias power and higher pressure -> higher etch rate
-#    - HBr vs Cl2: ~50% lower etch rate but more vertical profiles
-#    - higher bias reduced microtrenching under their conditions
-#
-# 2) Lee et al., JVST A 15(3), 573-578 (1997)
-#    DOI: 10.1116/1.580686
-#    - silicon shallow trench, planar ICP
-#    - higher inductive power and bias voltage -> higher etch rate
-#    - pure HBr gave positively angled profile
-#    - adding Cl2 to HBr improved profile toward vertical
-#    - O2 addition to Cl2 increased anisotropy
-#
-# IMPORTANT:
-# These papers define DIRECTIONAL CONSTRAINTS only.
-# Their absolute recipes/coefficients are NOT copied into our tool.
-
-
-BASE = {
+FAB_BASE_RECIPE = {
     "pressure": 50.0,
     "source_power": 880.0,
     "bias": 155.0,
@@ -37,61 +16,52 @@ BASE = {
     "o2_flow": 3.0,
 }
 
-BASE_V1_OVERETCH = 312.0
+FAB_BASE_TOTAL_DEPTH_NM = 1058.0
+TARGET_DEPTH_NM = 760.0
+TARGET_TOP_CD_NM = 95.0
 
 
-@dataclass
-class LiteratureCandidate:
-    score: float
-    pressure: float
-    source_power: float
-    bias: float
-    cl2_flow: float
-    hbr_flow: float
-    o2_flow: float
-    predicted_overetch: float
-    predicted_total_depth: float
-    profile_consistency_score: float
-    recipe_distance: float
+# ============================================================
+# Literature-guided profile consistency
+# ============================================================
+# References are used for DIRECTIONAL constraints only.
+#
+# 1) Vyvoda et al., JVST A 16(6), 3247-3258 (1998)
+#    DOI: 10.1116/1.581530
+#    crystalline Si / high-density plasma
+#    source, bias, pressure, Cl2/HBr effects
+#
+# 2) Lee et al., JVST A 15(3), 573-578 (1997)
+#    DOI: 10.1116/1.580686
+#    Si trench / ICP / Cl2-HBr chemistry
+#
+# Absolute coefficients and optimal recipes are NOT copied.
 
 
-def _reactive_ratios(cl2_flow, hbr_flow):
+def _reactive_ratios(cl2_flow: float, hbr_flow: float):
     total = cl2_flow + hbr_flow
-
     if total <= 0:
         return 0.0, 0.0
 
-    return (
-        cl2_flow / total,
-        hbr_flow / total,
-    )
+    return cl2_flow / total, hbr_flow / total
 
 
 def literature_profile_score(
-    pressure,
-    source_power,
-    bias,
-    cl2_flow,
-    hbr_flow,
-    o2_flow,
-):
+    pressure: float,
+    source_power: float,
+    bias: float,
+    cl2_flow: float,
+    hbr_flow: float,
+    o2_flow: float,
+) -> float:
     """
-    0~1 literature-consistency score.
+    0~1 literature-consistency indicator.
 
-    This is NOT a measured sidewall angle.
-    It only scores whether the candidate follows directions
-    supported by Vyvoda 1998 and Lee 1997.
-
-    Design logic:
-    - HBr-dominant chemistry is favored over pure Cl2
-      for vertical-profile tendency (Vyvoda).
-    - pure HBr is not automatically best; retaining some Cl2
-      is favored because Lee reported Cl2 addition to HBr
-      improved verticality.
-    - bias around or above the FAB baseline is mildly favored
-      for anisotropy/microtrenching control.
-    - O2 presence receives only a small score because Lee's
-      direct anisotropy statement was for Cl2-dominant plasma.
+    IMPORTANT:
+    - This is NOT measured sidewall angle.
+    - This is NOT model accuracy.
+    - It is only a screening indicator for whether the chemistry /
+      bias direction is broadly consistent with the reviewed studies.
     """
     cl2_ratio, hbr_ratio = _reactive_ratios(
         cl2_flow,
@@ -100,8 +70,7 @@ def literature_profile_score(
 
     score = 0.0
 
-    # HBr-dominant chemistry:
-    # 70% -> zero contribution, 90% -> full contribution.
+    # HBr-dominant chemistry favored for vertical-profile tendency.
     score += 0.35 * max(
         0.0,
         min(
@@ -110,8 +79,7 @@ def literature_profile_score(
         ),
     )
 
-    # Some Cl2 retained in HBr:
-    # broad consistency band, NOT an "optimum" from literature.
+    # Retain some Cl2 instead of pure HBr.
     if 0.08 <= cl2_ratio <= 0.20:
         score += 0.30
     else:
@@ -124,9 +92,7 @@ def literature_profile_score(
             0.30 - 1.5 * distance,
         )
 
-    # Bias:
-    # higher bias can improve anisotropy / reduce microtrenching,
-    # but do not reward unlimited increase.
+    # Keep sufficient bias for ion directionality.
     score += 0.20 * max(
         0.0,
         min(
@@ -135,7 +101,7 @@ def literature_profile_score(
         ),
     )
 
-    # O2: small weight only.
+    # O2 influence receives only a small screening weight.
     score += 0.10 * max(
         0.0,
         min(
@@ -144,94 +110,134 @@ def literature_profile_score(
         ),
     )
 
-    # Keep a small neutral floor.
     score += 0.05
 
     return min(score, 1.0)
 
 
 def recipe_distance_from_fab(
-    pressure,
-    source_power,
-    bias,
-    cl2_flow,
-    hbr_flow,
-):
+    pressure: float,
+    source_power: float,
+    bias: float,
+    cl2_flow: float,
+    hbr_flow: float,
+) -> float:
     """
     Mean normalized distance from the original FAB recipe.
-    Lower is closer.
+    Used only as a tie-breaker.
     """
     terms = [
-        abs(pressure - BASE["pressure"])
-        / BASE["pressure"],
-        abs(source_power - BASE["source_power"])
-        / BASE["source_power"],
-        abs(bias - BASE["bias"])
-        / BASE["bias"],
-        abs(cl2_flow - BASE["cl2_flow"])
-        / BASE["cl2_flow"],
-        abs(hbr_flow - BASE["hbr_flow"])
-        / BASE["hbr_flow"],
+        abs(pressure - FAB_BASE_RECIPE["pressure"])
+        / FAB_BASE_RECIPE["pressure"],
+        abs(source_power - FAB_BASE_RECIPE["source_power"])
+        / FAB_BASE_RECIPE["source_power"],
+        abs(bias - FAB_BASE_RECIPE["bias"])
+        / FAB_BASE_RECIPE["bias"],
+        abs(cl2_flow - FAB_BASE_RECIPE["cl2_flow"])
+        / FAB_BASE_RECIPE["cl2_flow"],
+        abs(hbr_flow - FAB_BASE_RECIPE["hbr_flow"])
+        / FAB_BASE_RECIPE["hbr_flow"],
     ]
 
     return sum(terms) / len(terms)
 
 
-def rank_candidate_recipes(
-    target_depth_nm=760.0,
-    top_n=10,
+def _v1_rate_proxy(
+    pressure: float,
+    source_power: float,
+    bias: float,
+    cl2_flow: float,
+    hbr_flow: float,
+    o2_flow: float,
+) -> float:
+    """
+    V1 model is used as a RELATIVE etch-rate proxy.
+
+    etch_time is fixed to 1.0 so result.etch_depth is proportional
+    to the V1 etch rate.
+    """
+    result = predict_etch(
+        pressure=pressure,
+        source_power=source_power,
+        bias=bias,
+        etch_time=1.0,
+        cl2_flow=cl2_flow,
+        hbr_flow=hbr_flow,
+        o2_flow=o2_flow,
+    )
+
+    return float(result.etch_depth)
+
+
+def rank_target_recipe_candidates(
+    target_depth_nm: float = TARGET_DEPTH_NM,
+    top_n: int = 10,
 ) -> List[Dict]:
     """
-    Candidate search around the FAB recipe.
+    Automatic grid search.
 
-    Quantitative over-etch:
-        existing V1 model
+    Calculation:
+        predicted_depth
+        = actual FAB anchor depth
+          x V1 relative etch-rate factor
+          x relative etch-time factor
 
-    Literature:
-        only used to constrain/rank profile consistency.
+    Search ranking:
+      1) minimum target-depth error
+      2) higher literature profile-consistency
+      3) smaller distance from original FAB recipe
 
-    Therefore the output means:
-        "follow-up experiment candidate inside the current model",
-    NOT:
-        "validated optimal FAB recipe".
+    No post-hoc coefficient fitting is performed to force the target.
     """
-    candidates = []
+    base_rate_proxy = _v1_rate_proxy(
+        pressure=FAB_BASE_RECIPE["pressure"],
+        source_power=FAB_BASE_RECIPE["source_power"],
+        bias=FAB_BASE_RECIPE["bias"],
+        cl2_flow=FAB_BASE_RECIPE["cl2_flow"],
+        hbr_flow=FAB_BASE_RECIPE["hbr_flow"],
+        o2_flow=FAB_BASE_RECIPE["o2_flow"],
+    )
 
-    # Keep search reasonably near the FAB condition.
-    pressures = [40.0, 45.0, 50.0]
-    source_powers = [750.0, 820.0, 880.0]
+    # Search space fixed BEFORE seeing the result.
+    pressures = [35.0, 40.0, 45.0, 50.0]
+    source_powers = [700.0, 750.0, 800.0, 850.0, 880.0]
     biases = [155.0, 170.0, 185.0]
 
-    # Existing reactive total = 18 + 120 = 138 sccm.
     reactive_total = 138.0
+    hbr_ratios = [0.82, 0.85, 0.87, 0.90]
 
-    # HBr-dominant but retain some Cl2.
-    hbr_ratios = [
-        0.82,
+    # Practical coarse search: 5% intervals.
+    time_ratios = [
+        0.75,
+        0.80,
         0.85,
-        0.87,
         0.90,
+        0.95,
+        1.00,
     ]
+
+    candidates = []
 
     for pressure in pressures:
         for source_power in source_powers:
             for bias in biases:
                 for hbr_ratio in hbr_ratios:
-                    hbr_flow = (
-                        reactive_total * hbr_ratio
-                    )
-                    cl2_flow = (
-                        reactive_total - hbr_flow
-                    )
+                    hbr_flow = reactive_total * hbr_ratio
+                    cl2_flow = reactive_total - hbr_flow
+                    o2_flow = 3.0
 
-                    result = predict_etch(
+                    candidate_rate_proxy = _v1_rate_proxy(
                         pressure=pressure,
                         source_power=source_power,
                         bias=bias,
-                        etch_time=1.0,
                         cl2_flow=cl2_flow,
                         hbr_flow=hbr_flow,
-                        o2_flow=3.0,
+                        o2_flow=o2_flow,
+                    )
+
+                    relative_etch_rate = (
+                        candidate_rate_proxy
+                        / base_rate_proxy
                     )
 
                     profile_score = (
@@ -241,62 +247,83 @@ def rank_candidate_recipes(
                             bias=bias,
                             cl2_flow=cl2_flow,
                             hbr_flow=hbr_flow,
-                            o2_flow=3.0,
+                            o2_flow=o2_flow,
                         )
                     )
 
-                    distance = recipe_distance_from_fab(
-                        pressure=pressure,
-                        source_power=source_power,
-                        bias=bias,
-                        cl2_flow=cl2_flow,
-                        hbr_flow=hbr_flow,
-                    )
+                    # Hard screening rather than arbitrary weighted penalty.
+                    if profile_score < 0.80:
+                        continue
 
-                    # Lower is better.
-                    #
-                    # 70%: lower V1 over-etch
-                    # 20%: paper-consistent profile tendency
-                    # 10%: stay near actual FAB recipe
-                    #
-                    # These are ranking weights, not physical coefficients.
-                    score = (
-                        0.70
-                        * (
-                            result.etch_depth
-                            / BASE_V1_OVERETCH
-                        )
-                        + 0.20
-                        * (1.0 - profile_score)
-                        + 0.10
-                        * distance
-                    )
-
-                    candidates.append(
-                        LiteratureCandidate(
-                            score=score,
+                    recipe_distance = (
+                        recipe_distance_from_fab(
                             pressure=pressure,
                             source_power=source_power,
                             bias=bias,
                             cl2_flow=cl2_flow,
                             hbr_flow=hbr_flow,
-                            o2_flow=3.0,
-                            predicted_overetch=(
-                                result.etch_depth
-                            ),
-                            predicted_total_depth=(
-                                target_depth_nm
-                                + result.etch_depth
-                            ),
-                            profile_consistency_score=(
-                                profile_score
-                            ),
-                            recipe_distance=distance,
                         )
                     )
 
+                    for time_ratio in time_ratios:
+                        predicted_depth = (
+                            FAB_BASE_TOTAL_DEPTH_NM
+                            * relative_etch_rate
+                            * time_ratio
+                        )
+
+                        error_nm = abs(
+                            predicted_depth
+                            - target_depth_nm
+                        )
+
+                        error_pct = (
+                            error_nm
+                            / target_depth_nm
+                            * 100.0
+                        )
+
+                        candidates.append(
+                            {
+                                "Pressure (mTorr)": pressure,
+                                "Source (W)": source_power,
+                                "Bias (V)": bias,
+                                "Cl2 (sccm)": round(
+                                    cl2_flow,
+                                    1,
+                                ),
+                                "HBr (sccm)": round(
+                                    hbr_flow,
+                                    1,
+                                ),
+                                "O2 (sccm)": o2_flow,
+                                "Time Ratio": time_ratio,
+                                "Relative Etch Rate": (
+                                    relative_etch_rate
+                                ),
+                                "Predicted Depth (nm)": (
+                                    predicted_depth
+                                ),
+                                "Depth Error (nm)": error_nm,
+                                "Depth Error (%)": error_pct,
+                                "Profile Consistency": (
+                                    profile_score
+                                ),
+                                "Recipe Distance": (
+                                    recipe_distance
+                                ),
+                            }
+                        )
+
+    # Lexicographic engineering ranking:
+    # depth spec first, profile direction second,
+    # minimal recipe change third.
     candidates.sort(
-        key=lambda item: item.score
+        key=lambda x: (
+            x["Depth Error (%)"],
+            -x["Profile Consistency"],
+            x["Recipe Distance"],
+        )
     )
 
     output = []
@@ -304,48 +331,48 @@ def rank_candidate_recipes(
     for item in candidates[:top_n]:
         output.append(
             {
-                "Score": round(
-                    item.score,
-                    4,
-                ),
                 "Pressure (mTorr)": round(
-                    item.pressure,
+                    item["Pressure (mTorr)"],
                     1,
                 ),
                 "Source (W)": round(
-                    item.source_power,
+                    item["Source (W)"],
                     1,
                 ),
                 "Bias (V)": round(
-                    item.bias,
+                    item["Bias (V)"],
                     1,
                 ),
-                "Cl2 (sccm)": round(
-                    item.cl2_flow,
+                "Cl2 (sccm)": item["Cl2 (sccm)"],
+                "HBr (sccm)": item["HBr (sccm)"],
+                "O2 (sccm)": item["O2 (sccm)"],
+                "Time Ratio": round(
+                    item["Time Ratio"],
+                    2,
+                ),
+                "Relative Etch Rate (%)": round(
+                    item["Relative Etch Rate"]
+                    * 100.0,
                     1,
                 ),
-                "HBr (sccm)": round(
-                    item.hbr_flow,
+                "Predicted Depth (nm)": round(
+                    item["Predicted Depth (nm)"],
                     1,
                 ),
-                "O2 (sccm)": round(
-                    item.o2_flow,
+                "Depth Error (nm)": round(
+                    item["Depth Error (nm)"],
                     1,
                 ),
-                "V1 Pred. Over-etch (nm)": round(
-                    item.predicted_overetch,
-                    1,
+                "Depth Error (%)": round(
+                    item["Depth Error (%)"],
+                    2,
                 ),
-                "Pred. Total Depth (nm)": round(
-                    item.predicted_total_depth,
-                    1,
-                ),
-                "Literature Profile Score": round(
-                    item.profile_consistency_score,
+                "Profile Consistency": round(
+                    item["Profile Consistency"],
                     3,
                 ),
                 "Recipe Distance": round(
-                    item.recipe_distance,
+                    item["Recipe Distance"],
                     3,
                 ),
             }
@@ -363,9 +390,9 @@ def literature_summary():
             ),
             "doi": "10.1116/1.581530",
             "used_for": (
-                "crystalline-Si: source/bias/pressure "
-                "etch-rate direction; HBr vertical-profile "
-                "tendency; bias/microtrenching direction"
+                "crystalline Si high-density plasma etch: "
+                "source/bias/pressure etch-rate direction, "
+                "HBr profile tendency"
             ),
         },
         {
@@ -375,9 +402,9 @@ def literature_summary():
             ),
             "doi": "10.1116/1.580686",
             "used_for": (
-                "Si trench: inductive/bias etch-rate "
-                "direction; Cl2 addition to HBr for "
-                "more vertical profile; O2/aniso direction"
+                "Si trench Cl2/HBr etch: "
+                "power/bias etch-rate direction and "
+                "gas-composition profile tendency"
             ),
         },
     ]
